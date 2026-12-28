@@ -716,7 +716,7 @@ const LISTENERS_API = "https://alcalafiesta.com/oyente.php";
 const TARGET_MATCH = "/alcala_1/radio.mp3";
 const SPONSORS_API = "https://alcalafiesta.com/publicidad.json";
 const DEFAULT_LOGO = "./icono-512.png";
-const SITE_URL = "https://alcalafiesta.com/apk.html";
+const SITE_URL = "https://app.alcalafiesta.com/";
 const SHARE_GREETING = "Hola! Qué alegría saludarte. Te damos la bienvenida a Alcalá Fiesta 90.3 FM, La Que Te Mueve. Conéctate y escuchanos en vivo aquí:";
 const PHONE = "573206137061";
 
@@ -942,29 +942,32 @@ function scheduleReconnect() {
     setStatusBadge("buffering", "RECONECTANDO");
     reconnectTimer = setTimeout(() => {
         reconnectTimer = null;
-        if (userWantsPlay) startStream(true);
+        if (userWantsPlay) startStream(true).catch(() => {});
     }, delayMs);
 }
 
 async function startStream(forceFreshUrl = false) {
     clearReconnectTimer();
     setIcon("loading");
-    if (!corsFailed) {
-        if (!vizInit) initViz();
-        await resumeAudioContext();
-    }
+
     if (forceFreshUrl || !audio.src || !audio.src.includes("radio.mp3")) {
         audio.src = buildStreamUrl();
     }
+
     try {
         await audio.play();
+        if (!corsFailed) {
+            if (!vizInit) initViz();
+            await resumeAudioContext();
+        }
         reconnectAttempts = 0;
         setIcon("pause");
         updateMediaSession();
         updateMeta();
         setTimeout(syncListeners, 1200);
+        return;
     } catch (e) {
-        if (!corsFailed) {
+        if (!corsFailed && e && e.name !== "NotAllowedError") {
             corsFailed = true;
             audio.crossOrigin = null;
             audio.removeAttribute("crossorigin");
@@ -978,8 +981,12 @@ async function startStream(forceFreshUrl = false) {
                 return;
             } catch (err2) {}
         }
-        if (userWantsPlay) scheduleReconnect();
-        else setIcon("play");
+        if (userWantsPlay) {
+            setStatusBadge("buffering", "TOCA PLAY");
+            scheduleReconnect();
+        } else {
+            setIcon("play");
+        }
     }
 }
 
@@ -996,7 +1003,7 @@ function stopStream() {
 
 function togglePlay() {
     if (userWantsPlay) stopStream();
-    else { userWantsPlay = true; startStream(true); }
+    else { userWantsPlay = true; startStream(true).catch(() => {}); }
 }
 
 playBtn.addEventListener("click", togglePlay);
@@ -1027,7 +1034,7 @@ window.addEventListener("offline", () => {
 
 window.addEventListener("online", () => {
     reconnectAttempts = 0;
-    if (userWantsPlay && audio.paused) startStream(true);
+    if (userWantsPlay && audio.paused) startStream(true).catch(() => {});
     updateMeta();
     setTimeout(syncListeners, 1200);
 });
@@ -1049,7 +1056,7 @@ document.addEventListener("visibilitychange", async () => {
     } else {
         isBackgroundMode = false;
         await resumeAudioContext();
-        if (userWantsPlay && audio.paused && !reconnectTimer) startStream(false);
+        if (userWantsPlay && audio.paused && !reconnectTimer) startStream(false).catch(() => {});
         updateMeta();
         syncListeners();
         startPolling();
@@ -1355,13 +1362,17 @@ window.addEventListener("load", () => {
     syncListeners();
     startPolling();
 
-    const wantsAutoplay =
-        new URLSearchParams(window.location.search).get("autoplay") === "1" ||
+    const params = new URLSearchParams(window.location.search);
+    const isStandalone =
         window.matchMedia("(display-mode: standalone)").matches ||
-        window.navigator.standalone === true;
+        window.navigator.standalone === true ||
+        document.referrer.includes("android-app://");
+
+    const wantsAutoplay = params.get("autoplay") === "1" || isStandalone;
 
     if (wantsAutoplay) {
         userWantsPlay = true;
+        setStatusBadge("buffering", "CONECTANDO");
         startStream(true).catch(() => {});
 
         const unlockOnce = () => {
