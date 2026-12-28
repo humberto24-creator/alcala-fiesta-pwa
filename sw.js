@@ -1,6 +1,7 @@
-const CACHE_NAME = "alcala-fiesta-v2.5.1";
+const CACHE_NAME = "alcala-fiesta-v2.5.2";
 const STATIC_ASSETS = [
   "./",
+  "./index.html",
   "./apk.html",
   "./manifest.json",
   "./icono-192.png",
@@ -9,9 +10,10 @@ const STATIC_ASSETS = [
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(STATIC_ASSETS))
+    caches.open(CACHE_NAME)
+      .then((cache) => cache.addAll(STATIC_ASSETS).catch(() => {}))
+      .then(() => self.skipWaiting())
   );
-  self.skipWaiting();
 });
 
 self.addEventListener("activate", (event) => {
@@ -46,6 +48,9 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
+  // Solo interceptar mismo origen para HTML / manifest / estáticos
+  if (url.origin !== self.location.origin) return;
+
   // HTML / manifest: red primero para tomar cambios rápido
   if (req.mode === "navigate" || url.pathname.endsWith("manifest.json")) {
     event.respondWith(
@@ -57,7 +62,9 @@ self.addEventListener("fetch", (event) => {
           }
           return res;
         })
-        .catch(() => caches.match(req).then((cached) => cached || caches.match("./apk.html")))
+        .catch(() =>
+          caches.match(req).then((cached) => cached || caches.match("./apk.html"))
+        )
     );
     return;
   }
@@ -68,16 +75,17 @@ self.addEventListener("fetch", (event) => {
       if (cached) return cached;
       return fetch(req)
         .then((res) => {
-          if (res && res.status === 200 && req.url.startsWith("http")) {
+          if (res && res.status === 200) {
             const copy = res.clone();
             caches.open(CACHE_NAME).then((cache) => cache.put(req, copy)).catch(() => {});
           }
           return res;
         })
-        .catch(() => {
+        .catch(async () => {
           if (req.destination === "image") {
-            return caches.match("./icono-512.png");
+            return (await caches.match("./icono-512.png")) || Response.error();
           }
+          return Response.error();
         });
     })
   );
