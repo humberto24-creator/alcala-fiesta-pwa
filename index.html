@@ -722,7 +722,6 @@ const PHONE = "573206137061";
 
 const META_POLL_MS = 3000;
 const LISTENERS_POLL_MS = 15000;
-const WATCHDOG_MS = 10000;
 
 const PLACEHOLDER_ARTISTS = new Set([
     "", "artist", "artista", "unknown", "desconocido", "n/a", "none", "null", "various artists"
@@ -734,19 +733,13 @@ audio.preload = "auto";
 audio.volume = 1.0;
 
 let userWantsPlay = false;
-let isStartingStream = false;
 let reconnectTimer = null;
-let reconnectAttempts = 0;
-let corsFailed = false;
 let scrollTimer = null;
 let metaPollTimer = null;
 let listenersPollTimer = null;
-let watchdogTimer = null;
 let metaInFlight = false;
 let lastVolume = 1.0;
 let lastKnownListeners = null;
-let lastPlayhead = -1;
-let stuckTicks = 0;
 let currentTrack = "";
 let currentArtist = "Alcalá Fiesta 90.3 FM";
 let currentSongName = "En Vivo";
@@ -871,9 +864,7 @@ function initViz() {
         source.connect(analyser);
         analyser.connect(audioCtx.destination);
         vizInit = true;
-    } catch (e) {
-        corsFailed = true;
-    }
+    } catch (e) {}
 }
 
 function renderViz() {
@@ -904,13 +895,8 @@ function renderViz() {
         const gap = 3;
         const barW = (w - (gap * (bars - 1))) / bars;
 
-        const audioActive = userWantsPlay && !audio.paused && audio.readyState >= 2;
-
-        if (isBackgroundMode || !audioActive || !analyser || corsFailed) {
-            const pulse = !isBackgroundMode && userWantsPlay && audio.paused
-                ? 0.45 + 0.25 * Math.sin(Date.now() / 260)
-                : 0.24;
-            ctx.fillStyle = `rgba(56, 189, 248, ${pulse.toFixed(2)})`;
+        if (isBackgroundMode || !userWantsPlay || audio.paused || !analyser) {
+            ctx.fillStyle = "rgba(56, 189, 248, 0.24)";
             for (let i = 0; i < bars; i++) ctx.fillRect(i * (barW + gap), h - 3.5, barW, 3);
             return;
         }
@@ -946,79 +932,32 @@ function buildStreamUrl() {
     return `${STREAM_URL}${sep}live=${Date.now()}`;
 }
 
-function scheduleReconnect(reason = "stream") {
-    if (!userWantsPlay || reconnectTimer || isStartingStream) return;
-    const delays = [2500, 5000, 10000, 18000];
-    const delayMs = delays[Math.min(reconnectAttempts, delays.length - 1)];
-    reconnectAttempts++;
-    stuckTicks = 0;
+function scheduleReconnect(delayMs = 3500) {
+    if (!userWantsPlay || reconnectTimer) return;
     setStatusBadge("buffering", "RECONECTANDO");
-    reconnectTimer = setTimeout(() => {
-        reconnectTimer = null;
-        if (userWantsPlay) startStream(true).catch(() => {});
-    }, delayMs);
+    reconnectTimer = setTimeout(() => { reconnectTimer = null; if (userWantsPlay) startStream(true); }, delayMs);
 }
 
 async function startStream(forceFreshUrl = false) {
-    if (!userWantsPlay || isStartingStream) return;
-    isStartingStream = true;
     clearReconnectTimer();
     setIcon("loading");
-
+    if (!vizInit) initViz();
+    await resumeAudioContext();
+    if (forceFreshUrl || !audio.src || !audio.src.includes("radio.mp3")) audio.src = buildStreamUrl();
     try {
-        if (forceFreshUrl || !audio.src || !audio.src.includes("radio.mp3")) {
-            audio.pause();
-            audio.src = buildStreamUrl();
-            audio.load();
-        }
-
         await audio.play();
-        if (!corsFailed && !vizInit) {
-            initViz();
-        }
-        await resumeAudioContext();
-
-        reconnectAttempts = 0;
-        stuckTicks = 0;
-        lastPlayhead = audio.currentTime;
         setIcon("pause");
         updateMediaSession();
         updateMeta();
         setTimeout(syncListeners, 1200);
     } catch (e) {
-        if (!corsFailed && e && e.name !== "NotAllowedError" && !vizInit) {
-            corsFailed = true;
-            audio.crossOrigin = null;
-            audio.removeAttribute("crossorigin");
-            audio.src = buildStreamUrl();
-            audio.load();
-            try {
-                await audio.play();
-                reconnectAttempts = 0;
-                stuckTicks = 0;
-                setIcon("pause");
-                updateMediaSession();
-                updateMeta();
-                return;
-            } catch (err2) {}
-        }
-        if (userWantsPlay) {
-            setStatusBadge("buffering", e && e.name === "NotAllowedError" ? "TOCA PLAY" : "RECONECTANDO");
-            scheduleReconnect("play-error");
-        } else {
-            setIcon("play");
-        }
-    } finally {
-        isStartingStream = false;
+        if (userWantsPlay) scheduleReconnect(3500);
+        else setIcon("play");
     }
 }
 
 function stopStream() {
     userWantsPlay = false;
-    isStartingStream = false;
-    reconnectAttempts = 0;
-    stuckTicks = 0;
-    lastPlayhead = -1;
     clearReconnectTimer();
     audio.pause();
     audio.removeAttribute("src");
@@ -1029,7 +968,7 @@ function stopStream() {
 
 function togglePlay() {
     if (userWantsPlay) stopStream();
-    else { userWantsPlay = true; startStream(true).catch(() => {}); }
+    else { userWantsPlay = true; startStream(true); }
 }
 
 playBtn.addEventListener("click", togglePlay);
@@ -1047,26 +986,11 @@ function updateVolumeUI(val) {
 volEl.addEventListener("input", (e) => { const val = Number(e.target.value); if (val > 0) lastVolume = val; updateVolumeUI(val); });
 muteBtn.addEventListener("click", () => { if (Number(volEl.value) > 0) { lastVolume = Number(volEl.value); updateVolumeUI(0); } else { updateVolumeUI(lastVolume > 0 ? lastVolume : 0.8); } });
 
-audio.addEventListener("playing", () => {
-    clearReconnectTimer();
-    reconnectAttempts = 0;
-    stuckTicks = 0;
-    lastPlayhead = audio.currentTime;
-    resumeAudioContext();
-    if (userWantsPlay) setIcon("pause");
-    updateMeta();
-});
+audio.addEventListener("playing", () => { clearReconnectTimer(); resumeAudioContext(); if (userWantsPlay) setIcon("pause"); updateMeta(); });
 audio.addEventListener("canplay", () => resumeAudioContext());
 audio.addEventListener("waiting", () => { if (userWantsPlay) setStatusBadge("buffering", "BUFFERING"); });
-audio.addEventListener("stalled", () => { if (userWantsPlay) scheduleReconnect("stalled"); });
-audio.addEventListener("abort", () => { if (userWantsPlay && !isStartingStream) scheduleReconnect("abort"); });
-audio.addEventListener("suspend", () => {
-    if (userWantsPlay && (audio.paused || audio.readyState === 0)) {
-        scheduleReconnect("suspend");
-    }
-});
-audio.addEventListener("ended", () => { if (userWantsPlay) scheduleReconnect("ended"); });
-audio.addEventListener("error", () => { if (userWantsPlay) scheduleReconnect("error"); });
+audio.addEventListener("ended", () => { if (userWantsPlay) scheduleReconnect(2000); });
+audio.addEventListener("error", () => { if (userWantsPlay) scheduleReconnect(3500); });
 
 window.addEventListener("offline", () => {
     if (userWantsPlay) setStatusBadge("buffering", "SIN RED");
@@ -1074,69 +998,29 @@ window.addEventListener("offline", () => {
 });
 
 window.addEventListener("online", () => {
-    reconnectAttempts = 0;
-    stuckTicks = 0;
-    clearReconnectTimer();
-    if (userWantsPlay) startStream(true).catch(() => {});
+    if (userWantsPlay && audio.paused) startStream(true);
     updateMeta();
     setTimeout(syncListeners, 1200);
 });
 
-function startWatchdog() {
-    if (watchdogTimer) return;
-    watchdogTimer = setInterval(() => {
-        if (!userWantsPlay || isStartingStream || reconnectTimer) {
-            stuckTicks = 0;
-            return;
-        }
-        if (audio.paused || audio.readyState === 0 || audio.networkState === HTMLMediaElement.NETWORK_NO_SOURCE) {
-            stuckTicks++;
-            if (stuckTicks >= 2) {
-                stuckTicks = 0;
-                scheduleReconnect("watchdog-paused");
-            }
-            return;
-        }
-        const nowHead = audio.currentTime;
-        if (nowHead === lastPlayhead) {
-            stuckTicks++;
-            if (stuckTicks >= 3) {
-                stuckTicks = 0;
-                scheduleReconnect("watchdog-frozen");
-            }
-        } else {
-            stuckTicks = 0;
-            lastPlayhead = nowHead;
-        }
-    }, WATCHDOG_MS);
-}
-
-function stopPolling() {
-    if (metaPollTimer) { clearInterval(metaPollTimer); metaPollTimer = null; }
-    if (listenersPollTimer) { clearInterval(listenersPollTimer); listenersPollTimer = null; }
-}
-
-function startPolling() {
-    if (!metaPollTimer) metaPollTimer = setInterval(updateMeta, META_POLL_MS);
-    if (!listenersPollTimer) listenersPollTimer = setInterval(syncListeners, LISTENERS_POLL_MS);
-}
-
-document.addEventListener("visibilitychange", async () => {
-    if (document.hidden) {
-        isBackgroundMode = true;
-        stopPolling();
-    } else {
-        isBackgroundMode = false;
-        await resumeAudioContext();
-        if (userWantsPlay && (audio.paused || audio.readyState === 0) && !reconnectTimer) {
-            startStream(true).catch(() => {});
-        } else if (userWantsPlay && !audio.paused) {
-            setIcon("pause");
-        }
-        updateMeta();
-        syncListeners();
-        startPolling();
+async function handleReturnToApp() {
+    isBackgroundMode = false;
+    await resumeAudioContext();
+    if (userWantsPlay && (audio.paused || audio.readyState === 0)) {
+        clearReconnectTimer();
+        startStream(true).catch(() => {});
     }
+    updateMeta();
+    syncListeners();
+}
+
+document.addEventListener("visibilitychange", () => {
+    if (document.hidden) isBackgroundMode = true;
+    else handleReturnToApp();
+});
+
+window.addEventListener("pageshow", () => {
+    if (!document.hidden) handleReturnToApp();
 });
 
 function getSharePayload() { return { text: SHARE_GREETING, url: SITE_URL }; }
@@ -1431,25 +1315,25 @@ async function updateMeta() {
     }
 }
 
+function startPolling() {
+    if (!metaPollTimer) metaPollTimer = setInterval(updateMeta, META_POLL_MS);
+    if (!listenersPollTimer) listenersPollTimer = setInterval(syncListeners, LISTENERS_POLL_MS);
+}
+
 window.addEventListener("load", () => {
     updateVolumeUI(1.0);
     renderViz();
     updateMeta();
     syncListeners();
     startPolling();
-    startWatchdog();
 
-    const params = new URLSearchParams(window.location.search);
-    const isStandalone =
+    const wantsAutoplay =
+        new URLSearchParams(window.location.search).get("autoplay") === "1" ||
         window.matchMedia("(display-mode: standalone)").matches ||
-        window.navigator.standalone === true ||
-        document.referrer.includes("android-app://");
-
-    const wantsAutoplay = params.get("autoplay") === "1" || isStandalone;
+        window.navigator.standalone === true;
 
     if (wantsAutoplay) {
         userWantsPlay = true;
-        setStatusBadge("buffering", "CONECTANDO");
         startStream(true).catch(() => {});
 
         const unlockOnce = () => {
